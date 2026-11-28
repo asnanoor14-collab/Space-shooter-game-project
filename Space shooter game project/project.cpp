@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -62,20 +63,58 @@ enum GameScreen { MENU, INSTRUCTIONS, HIGH_SCORE, PLAYING, PAUSED, LEVEL_COMPLET
 
 // --- Audio Globals ---
 // Tracks:
-//   0 -> game1,2,3.ogg (Levels 1-3)
-//   1 -> game4,5,6.ogg (Levels 4-6)
-//   2 -> game7,8,9.ogg (Levels 7-9)
-//   3 -> game10.ogg    (Level 10)
-//   bossMusic     -> boss.ogg      (Plays continuously while boss is active)
-//   gameClashMusic-> gameclash.ogg (Game Over)
+//   0 -> game1,2,3.ogg     (Levels 1-3)
+//   1 -> game4,5,6.ogg     (Levels 4-6)
+//   2 -> game7,8,9.ogg     (Levels 7-9)
+//   3 -> game10.ogg        (Level 10)
+//   bossMusic              -> suspensemusic.ogg (Plays while boss is active)
+//   gameOverSound          -> gameover.ogg      (Plays ONCE when plane dies / Game Over)
 static constexpr int LEVEL_MUSIC_COUNT = 4;
 Music levelMusic[LEVEL_MUSIC_COUNT]{};
+bool levelMusicLoaded[LEVEL_MUSIC_COUNT]{};
 Music bossMusic{};
-Music gameClashMusic{};
+bool bossMusicLoaded = false;
+Sound gameOverSound{};
+bool gameOverSoundLoaded = false;
+std::string gameOverSoundStatus = "Audio not initialised";
 bool audioReady = false;
 GameScreen prevAudioScreen = MENU;
 int prevAudioLevel = -1;
 bool prevBossActive = false;
+
+bool isMusicReady(const Music& m, bool loaded) {
+    return audioReady && loaded && (m.stream.buffer != nullptr);
+}
+
+void safePlayMusic(Music& m, bool loaded) {
+    if (!isMusicReady(m, loaded)) return;
+    if (!IsMusicStreamPlaying(m)) {
+        PlayMusicStream(m);
+    }
+    ResumeMusicStream(m);
+}
+
+void safeStopMusic(Music& m, bool loaded) {
+    if (!isMusicReady(m, loaded)) return;
+    if (IsMusicStreamPlaying(m)) {
+        StopMusicStream(m);
+    }
+}
+
+void safePauseMusic(Music& m, bool loaded) {
+    if (!isMusicReady(m, loaded)) return;
+    if (IsMusicStreamPlaying(m)) {
+        PauseMusicStream(m);
+    }
+}
+
+void safeUpdateMusic(Music& m, bool loaded) {
+    if (!isMusicReady(m, loaded)) return;
+    if (!IsMusicStreamPlaying(m)) {
+        PlayMusicStream(m);
+    }
+    UpdateMusicStream(m);
+}
 
 int musicIndexForLevel(int lv) {
     if (lv <= 3) return 0;
@@ -84,10 +123,41 @@ int musicIndexForLevel(int lv) {
     return 3;
 }
 
+// Looks for an audio file in several likely locations and returns the first path that exists.
+// Returns an empty string if the file cannot be found anywhere.
+std::string findAudioFile(const char* name) {
+    std::string appDir = GetApplicationDirectory();
+    // Folder that contains this .cpp file (the full path is baked in at compile time).
+    std::string srcDir = __FILE__;
+    size_t slash = srcDir.find_last_of("\\/");
+    srcDir = (slash == std::string::npos) ? std::string() : srcDir.substr(0, slash + 1);
+    std::string candidates[] = {
+        std::string(name),
+        appDir + name,
+        srcDir + name,
+        std::string("resources/") + name,
+        appDir + "resources/" + name,
+        std::string("assets/") + name,
+        appDir + "assets/" + name,
+        std::string("../") + name,
+        appDir + "../" + name,
+        appDir + "../../" + name,
+        srcDir + "resources/" + name,
+        srcDir + "assets/" + name
+    };
+    for (const std::string& path : candidates) {
+        if (FileExists(path.c_str())) return path;
+    }
+    return std::string();
+}
+
 void initAudio() {
     SetTraceLogLevel(LOG_WARNING);
     InitAudioDevice();
-    if (!IsAudioDeviceReady()) return;
+    if (!IsAudioDeviceReady()) {
+        gameOverSoundStatus = "AUDIO DEVICE NOT READY (no sound output found)";
+        return;
+    }
     audioReady = true;
 
     const char* levelFiles[LEVEL_MUSIC_COUNT] = {
@@ -98,35 +168,76 @@ void initAudio() {
     };
 
     for (int i = 0; i < LEVEL_MUSIC_COUNT; ++i) {
-        levelMusic[i] = LoadMusicStream(levelFiles[i]);
-        levelMusic[i].looping = true;
-        SetMusicVolume(levelMusic[i], 0.80f);
+        if (FileExists(levelFiles[i])) {
+            levelMusic[i] = LoadMusicStream(levelFiles[i]);
+            levelMusicLoaded[i] = (levelMusic[i].stream.buffer != nullptr);
+            if (levelMusicLoaded[i]) {
+                levelMusic[i].looping = true;
+                SetMusicVolume(levelMusic[i], 0.80f);
+            }
+        }
     }
 
-    bossMusic = LoadMusicStream("boss.ogg");
-    bossMusic.looping = true;
-    SetMusicVolume(bossMusic, 0.88f);
+    if (FileExists("suspensemusic.ogg")) {
+        bossMusic = LoadMusicStream("suspensemusic.ogg");
+        bossMusicLoaded = (bossMusic.stream.buffer != nullptr);
+        if (bossMusicLoaded) {
+            bossMusic.looping = true;
+            SetMusicVolume(bossMusic, 0.88f);
+        }
+    }
 
-    gameClashMusic = LoadMusicStream("gameclash.ogg");
-    gameClashMusic.looping = true;
-    SetMusicVolume(gameClashMusic, 0.95f);
+    // Game over sound: loaded as a one-shot Sound so it plays once, reliably.
+    std::string goPath = findAudioFile("gameover.ogg");
+    if (!goPath.empty()) {
+        gameOverSound = LoadSound(goPath.c_str());
+        gameOverSoundLoaded = (gameOverSound.frameCount > 0);
+        if (gameOverSoundLoaded) {
+            SetSoundVolume(gameOverSound, 1.0f);
+            gameOverSoundStatus = "gameover.ogg loaded OK: " + goPath;
+        }
+        else {
+            gameOverSoundStatus = "gameover.ogg FOUND but could NOT be decoded (must be Ogg Vorbis): " + goPath;
+            TraceLog(LOG_WARNING, "gameover.ogg was found at '%s' but could not be decoded.", goPath.c_str());
+        }
+    }
+    else {
+        gameOverSoundStatus = std::string("gameover.ogg NOT FOUND. Put it in: ") + GetWorkingDirectory();
+        TraceLog(LOG_WARNING, "gameover.ogg NOT FOUND. Put it next to the .exe or in the project working folder.");
+    }
 }
 
 void unloadAudio() {
     if (!audioReady) return;
     for (int i = 0; i < LEVEL_MUSIC_COUNT; ++i) {
-        UnloadMusicStream(levelMusic[i]);
+        if (levelMusicLoaded[i]) {
+            UnloadMusicStream(levelMusic[i]);
+            levelMusicLoaded[i] = false;
+        }
     }
-    UnloadMusicStream(bossMusic);
-    UnloadMusicStream(gameClashMusic);
+    if (bossMusicLoaded) {
+        UnloadMusicStream(bossMusic);
+        bossMusicLoaded = false;
+    }
+    if (gameOverSoundLoaded) {
+        StopSound(gameOverSound);
+        UnloadSound(gameOverSound);
+        gameOverSoundLoaded = false;
+    }
     CloseAudioDevice();
     audioReady = false;
 }
 
+void stopGameOverSound() {
+    if (audioReady && gameOverSoundLoaded && IsSoundPlaying(gameOverSound)) {
+        StopSound(gameOverSound);
+    }
+}
+
 void stopAllLevelMusicExcept(int keepIndex) {
     for (int i = 0; i < LEVEL_MUSIC_COUNT; ++i) {
-        if (i != keepIndex && IsMusicStreamPlaying(levelMusic[i])) {
-            StopMusicStream(levelMusic[i]);
+        if (i != keepIndex) {
+            safeStopMusic(levelMusic[i], levelMusicLoaded[i]);
         }
     }
 }
@@ -134,23 +245,10 @@ void stopAllLevelMusicExcept(int keepIndex) {
 void stopAllMusic() {
     if (!audioReady) return;
     for (int i = 0; i < LEVEL_MUSIC_COUNT; ++i) {
-        if (IsMusicStreamPlaying(levelMusic[i])) {
-            StopMusicStream(levelMusic[i]);
-        }
+        safeStopMusic(levelMusic[i], levelMusicLoaded[i]);
     }
-    if (IsMusicStreamPlaying(bossMusic)) {
-        StopMusicStream(bossMusic);
-    }
-    if (IsMusicStreamPlaying(gameClashMusic)) {
-        StopMusicStream(gameClashMusic);
-    }
-}
-
-void startOrResumeMusic(Music& m) {
-    if (!IsMusicStreamPlaying(m)) {
-        PlayMusicStream(m);
-    }
-    ResumeMusicStream(m);
+    safeStopMusic(bossMusic, bossMusicLoaded);
+    stopGameOverSound();
 }
 
 Player player{};
@@ -194,64 +292,55 @@ void updateAudio(GameScreen currentScreen, int currentLevel) {
 
     int activeIdx = musicIndexForLevel(currentLevel);
     Music& targetLevelTrack = levelMusic[activeIdx];
+    bool targetLevelLoaded = levelMusicLoaded[activeIdx];
     bool bossActiveNow = (currentScreen == PLAYING && specialAlive);
 
     bool screenChanged = (currentScreen != prevAudioScreen);
     bool musicGroupChanged = (prevAudioLevel < 0) || (musicIndexForLevel(currentLevel) != musicIndexForLevel(prevAudioLevel));
     bool bossStateChanged = (bossActiveNow != prevBossActive);
 
-    if (currentScreen == PLAYING) {
-        if (IsMusicStreamPlaying(gameClashMusic)) {
-            StopMusicStream(gameClashMusic);
-        }
+    // The game over sound must never carry over to any other screen.
+    if (currentScreen != GAME_OVER) {
+        stopGameOverSound();
+    }
 
+    if (currentScreen == PLAYING) {
         if (bossActiveNow) {
             if (bossStateChanged || screenChanged) {
                 stopAllLevelMusicExcept(-1);
-                SeekMusicStream(bossMusic, 0.0f);
-                PlayMusicStream(bossMusic);
-                ResumeMusicStream(bossMusic);
+                safePlayMusic(bossMusic, bossMusicLoaded);
             }
-            UpdateMusicStream(bossMusic);
+            safeUpdateMusic(bossMusic, bossMusicLoaded);
         }
         else {
-            if (IsMusicStreamPlaying(bossMusic)) {
-                StopMusicStream(bossMusic);
-            }
+            safeStopMusic(bossMusic, bossMusicLoaded);
             if (screenChanged || musicGroupChanged || bossStateChanged) {
                 stopAllLevelMusicExcept(activeIdx);
-                startOrResumeMusic(targetLevelTrack);
+                safePlayMusic(targetLevelTrack, targetLevelLoaded);
             }
-            else if (!IsMusicStreamPlaying(targetLevelTrack)) {
-                PlayMusicStream(targetLevelTrack);
-            }
-            UpdateMusicStream(targetLevelTrack);
+            safeUpdateMusic(targetLevelTrack, targetLevelLoaded);
         }
     }
     else if (currentScreen == PAUSED || currentScreen == LEVEL_COMPLETE) {
         if (screenChanged) {
-            if (prevBossActive && IsMusicStreamPlaying(bossMusic)) {
-                PauseMusicStream(bossMusic);
+            if (prevBossActive) {
+                safePauseMusic(bossMusic, bossMusicLoaded);
             }
-            else if (IsMusicStreamPlaying(targetLevelTrack)) {
-                PauseMusicStream(targetLevelTrack);
+            else {
+                safePauseMusic(targetLevelTrack, targetLevelLoaded);
             }
         }
     }
     else if (currentScreen == GAME_OVER) {
         if (screenChanged) {
+            // Silence all game music, then play the game over sound once.
             stopAllLevelMusicExcept(-1);
-            if (IsMusicStreamPlaying(bossMusic)) {
-                StopMusicStream(bossMusic);
+            safeStopMusic(bossMusic, bossMusicLoaded);
+            if (gameOverSoundLoaded) {
+                StopSound(gameOverSound);
+                PlaySound(gameOverSound);
             }
-            SeekMusicStream(gameClashMusic, 0.0f);
-            PlayMusicStream(gameClashMusic);
-            ResumeMusicStream(gameClashMusic);
         }
-        else if (!IsMusicStreamPlaying(gameClashMusic)) {
-            PlayMusicStream(gameClashMusic);
-        }
-        UpdateMusicStream(gameClashMusic);
     }
     else {
         // MENU, INSTRUCTIONS, HIGH_SCORE, YOU_WIN
@@ -1163,6 +1252,8 @@ void updateGame(float dt) {
         updateAudio(screen, level);
     }
     else if (score - levelStartScore >= targetForLevel(level) && !specialAlive) {
+        shakeTimer = 0.0f;
+        shakeIntensity = 0.0f;
         screen = LEVEL_COMPLETE;
         lastLevelReached = level;
         saveHighScore();
@@ -1276,6 +1367,12 @@ void drawMenu() {
         drawCentered(TextFormat("TOP RECORD: %05i", highScore), 648, 20, GOLD);
     }
     drawCentered("UP / DOWN or W / S: SELECT     ENTER / SPACE / TAP: CONFIRM", 692, 16, LIGHTGRAY);
+
+    // Sound status banner at the TOP of the screen (remove this block once the sound works).
+    DrawRectangle(0, 0, SCREEN_W, 62, Color{ 0, 0, 0, 200 });
+    drawCentered("BUILD v3 - SOUND TEST: press T to play the game over sound", 6, 20, YELLOW);
+    drawCentered(("SOUND: " + gameOverSoundStatus).c_str(), 34, 18,
+        gameOverSoundLoaded ? LIME : ORANGE);
 }
 
 void drawInstructions() {
@@ -1373,29 +1470,32 @@ void drawPauseBox() {
 }
 
 void drawLevelComplete() {
-    DrawRectangle(0, 0, SCREEN_W, SCREEN_H, Fade(BLACK, 0.72f));
-    char buf[128];
-    drawCentered("LEVEL COMPLETE", 220, 52, SKYBLUE);
-    snprintf(buf, sizeof(buf), "Level %i cleared!", level);
-    drawCentered(buf, 305, 26, WHITE);
-    snprintf(buf, sizeof(buf), "Level score: %i", score - levelStartScore);
-    drawCentered(buf, 350, 23, WHITE);
-    snprintf(buf, sizeof(buf), "Total score: %i", score);
-    drawCentered(buf, 385, 23, WHITE);
-    snprintf(buf, sizeof(buf), "Lives: %i", player.lives);
-    drawCentered(buf, 420, 23, WHITE);
+    Rectangle card{ SCREEN_W / 2.0f - 310.0f, 175.0f, 620.0f, 410.0f };
+    DrawRectangleRounded(card, 0.08f, 12, Color{ 9, 17, 42, 248 });
+    DrawRectangleRoundedLinesEx(card, 0.08f, 12, 2.5f, LIME);
 
-    Rectangle nextBtn{ SCREEN_W / 2.0f - 280.0f, 485.0f, 265.0f, 44.0f };
-    Rectangle menuBtn{ SCREEN_W / 2.0f + 15.0f, 485.0f, 265.0f, 44.0f };
+    char buf[128];
+    drawCentered("LEVEL COMPLETED", 210, 48, LIME);
+    snprintf(buf, sizeof(buf), "Level %i Cleared!", level);
+    drawCentered(buf, 278, 28, SKYBLUE);
+    snprintf(buf, sizeof(buf), "Level Score: %i", score - levelStartScore);
+    drawCentered(buf, 326, 23, WHITE);
+    snprintf(buf, sizeof(buf), "Total Score: %i", score);
+    drawCentered(buf, 362, 23, GOLD);
+    snprintf(buf, sizeof(buf), "Remaining Lives: %i", player.lives);
+    drawCentered(buf, 398, 23, WHITE);
+
+    Rectangle nextBtn{ SCREEN_W / 2.0f - 280.0f, 470.0f, 265.0f, 46.0f };
+    Rectangle menuBtn{ SCREEN_W / 2.0f + 15.0f, 470.0f, 265.0f, 46.0f };
     DrawRectangleRounded(nextBtn, 0.25f, 8, Fade(LIME, 0.25f));
     DrawRectangleRoundedLinesEx(nextBtn, 0.25f, 8, 1.5f, LIME);
-    drawPlayIcon(nextBtn.x + 24.0f, nextBtn.y + 22.0f, 18, LIME);
-    DrawText(level >= MAX_LEVEL ? "SPACE / TAP: FINISH" : "SPACE / TAP: NEXT LVL", (int)(nextBtn.x + 44.0f), (int)(nextBtn.y + 13.0f), 17, WHITE);
+    drawPlayIcon(nextBtn.x + 24.0f, nextBtn.y + 23.0f, 18, LIME);
+    DrawText(level >= MAX_LEVEL ? "SPACE / TAP: FINISH" : "SPACE / TAP: NEXT LVL", (int)(nextBtn.x + 44.0f), (int)(nextBtn.y + 14.0f), 17, WHITE);
 
     DrawRectangleRounded(menuBtn, 0.25f, 8, Fade(SKYBLUE, 0.25f));
     DrawRectangleRoundedLinesEx(menuBtn, 0.25f, 8, 1.5f, SKYBLUE);
-    drawArrowIcon(menuBtn.x + 24.0f, menuBtn.y + 22.0f, 18, -1, SKYBLUE);
-    DrawText("M / TAP: MAIN MENU", (int)(menuBtn.x + 46.0f), (int)(menuBtn.y + 13.0f), 17, WHITE);
+    drawArrowIcon(menuBtn.x + 24.0f, menuBtn.y + 23.0f, 18, -1, SKYBLUE);
+    DrawText("M / TAP: MAIN MENU", (int)(menuBtn.x + 46.0f), (int)(menuBtn.y + 14.0f), 17, WHITE);
 }
 
 void drawEndScreen(const char* title, int reached) {
@@ -1409,6 +1509,10 @@ void drawEndScreen(const char* title, int reached) {
     snprintf(buf, sizeof(buf), "Level reached: %i / %i", reached, MAX_LEVEL);
     drawCentered(buf, 370, 26, WHITE);
     if (newHighScore) drawCentered("NEW HIGH SCORE!", 420, 32, GOLD);
+
+    // Sound status (remove these two lines once the sound works).
+    drawCentered(("SOUND: " + gameOverSoundStatus).c_str(), 600, 15,
+        gameOverSoundLoaded ? LIME : ORANGE);
 
     Rectangle againBtn{ SCREEN_W / 2.0f - 285.0f, 495.0f, 270.0f, 46.0f };
     Rectangle menuBtn{ SCREEN_W / 2.0f + 15.0f, 495.0f, 270.0f, 46.0f };
@@ -1425,7 +1529,7 @@ void drawEndScreen(const char* title, int reached) {
 
 int main() {
     SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT);
-    InitWindow(SCREEN_W, SCREEN_H, "Space Shooter - Raylib Edition");
+    InitWindow(SCREEN_W, SCREEN_H, "Space Shooter - BUILD v3 (sound test: press T on menu)");
     initAudio();
     SetTargetFPS(60);
     SetExitKey(KEY_NULL);
@@ -1453,6 +1557,10 @@ int main() {
             };
 
         if (screen == MENU) {
+            if (IsKeyPressed(KEY_T) && audioReady && gameOverSoundLoaded) {
+                StopSound(gameOverSound);
+                PlaySound(gameOverSound);
+            }
             if (IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_S)) menuChoice = (menuChoice + 1) % 4;
             if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W)) menuChoice = (menuChoice + 3) % 4;
 
@@ -1493,8 +1601,8 @@ int main() {
             else if (IsKeyPressed(KEY_M) || tapped(pauseMenuRect())) exitToMainMenu();
         }
         else if (screen == LEVEL_COMPLETE) {
-            Rectangle nextBtn{ SCREEN_W / 2.0f - 280.0f, 485.0f, 265.0f, 44.0f };
-            Rectangle menuBtn{ SCREEN_W / 2.0f + 15.0f, 485.0f, 265.0f, 44.0f };
+            Rectangle nextBtn{ SCREEN_W / 2.0f - 280.0f, 470.0f, 265.0f, 46.0f };
+            Rectangle menuBtn{ SCREEN_W / 2.0f + 15.0f, 470.0f, 265.0f, 46.0f };
             if (IsKeyPressed(KEY_SPACE) || IsKeyPressed(KEY_ENTER) || tapped(nextBtn)) {
                 if (level >= MAX_LEVEL) { screen = YOU_WIN; recordRunScore(); }
                 else { level++; levelStartScore = score; levelStartLives = player.lives; setupLevel(); screen = PLAYING; }
@@ -1515,7 +1623,7 @@ int main() {
         else if (screen == HIGH_SCORE) drawHighScore();
         else if (screen == PLAYING) drawGameplay(dt);
         else if (screen == PAUSED) { drawGameplay(0.0f); drawPauseBox(); }
-        else if (screen == LEVEL_COMPLETE) { drawGameplay(0.0f); drawLevelComplete(); }
+        else if (screen == LEVEL_COMPLETE) { drawBackground(dt, false, level); drawLevelComplete(); }
         else if (screen == GAME_OVER) { drawBackground(dt, false, level); drawEndScreen("GAME OVER", lastLevelReached); }
         else if (screen == YOU_WIN) { drawBackground(dt, false, level); drawEndScreen("YOU SAVED THE GALAXY!", MAX_LEVEL); }
         EndDrawing();
